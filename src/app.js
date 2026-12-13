@@ -3,6 +3,7 @@ import prisma from "./db/prisma.js";
 import authRoutes from "./modules/auth/auth.routes.js";
 import { ApiError } from "./utils/api-error.js";
 import { ApiResponse } from "./utils/api-response.js";
+import { authMiddleware } from "./middlewares/auth.middleware.js";
 const app = new Hono();
 
 app.get('/', (c) => {
@@ -12,6 +13,16 @@ app.get('/', (c) => {
     });
 });
 app.route("/api/v1/auth", authRoutes);
+
+app.get("/api/v1/test-auth", authMiddleware, (c) => {
+    const user = c.get("user");
+
+    return c.json({
+        success: true,
+        message: "Authenticated successfully",
+        data: user
+    });
+});
 
 app.get("/health", async (c) => {
     try {
