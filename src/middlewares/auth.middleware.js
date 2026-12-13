@@ -51,4 +51,53 @@ const authMiddleware = async (c, next) => {
     await next();
 };
 
-export { authMiddleware };
+const optionalAuthMiddleware = async (c, next) => {
+    const token = getCookie(c, "accessToken");
+
+    if (!token) {
+        await next();
+        return;
+    }
+
+    let payload;
+
+    try {
+        payload = await verify(
+            token,
+            process.env.ACCESS_TOKEN_SECRET,
+            "HS256"
+        );
+    } catch (error) {
+        throw new ApiError(401, "Invalid or expired access token");
+    }
+
+    const user = await prisma.user.findUnique({
+        where: {
+            id: payload.id
+        },
+        select: {
+            id: true,
+            username: true,
+            role: true,
+            isBanned: true
+        }
+    });
+
+    if (!user) {
+        throw new ApiError(401, "User not found");
+    }
+
+    if (user.isBanned) {
+        throw new ApiError(403, "Your account has been banned");
+    }
+
+    c.set("user", {
+        id: user.id,
+        username: user.username,
+        role: user.role
+    });
+
+    await next();
+};
+
+export { authMiddleware, optionalAuthMiddleware };

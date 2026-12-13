@@ -24,6 +24,9 @@ model User {
   likes         Like[]
   comments      Comment[]
   refreshTokens RefreshToken[]
+  profilePicture   String? @db.VarChar(500)
+  profilePictureId String? @db.VarChar(255)
+  bio String? @db.VarChar(500)
 }
 
 enum PostStatus {

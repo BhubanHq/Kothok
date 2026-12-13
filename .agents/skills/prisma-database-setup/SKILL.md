@@ -1,6 +1,6 @@
 ---
 name: prisma-database-setup
-description: Deprecated compatibility name for prisma-orm-setup. Use only when a user or existing integration explicitly invokes prisma-database-setup; otherwise select prisma-orm-setup.
+description: Deprecated compatibility name for prisma-orm-setup. Use only when a users or existing integration explicitly invokes prisma-database-setup; otherwise select prisma-orm-setup.
 license: MIT
 metadata:
   author: prisma
