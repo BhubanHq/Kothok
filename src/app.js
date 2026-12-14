@@ -13,12 +13,7 @@ import adminRoutes from "./modules/admin/admin.routes.js";
 
 const app = new Hono();
 
-app.get('/', (c) => {
-    return c.json({
-        success : true,
-        message : "Blogging Platform is running"
-    });
-});
+
 app.route("/api/v1/auth", authRoutes);
 app.route("/api/v1/posts", postRoutes);
 app.route("/api/v1/categories", categoryRoutes);
@@ -27,31 +22,8 @@ app.route("/api/v1", likeRoutes);
 app.route("/api/v1", userRoutes);
 app.route("/api/v1", adminRoutes);
 
-app.get("/api/v1/test-auth", authMiddleware, (c) => {
-    const user = c.get("user");
 
-    return c.json({
-        success: true,
-        message: "Authenticated successfully",
-        data: user
-    });
-});
 
-app.get("/health", async (c) => {
-    try {
-        await prisma.$queryRaw`SELECT 1`;
-
-        return c.json({
-            success: true,
-            message: "Application and database are healthy"
-        });
-    } catch (error) {
-        return c.json({
-            success: false,
-            message: "Database connection failed"
-        }, 503);
-    }
-});
 
 app.onError((err, c) => {
     if (err instanceof ApiError) {

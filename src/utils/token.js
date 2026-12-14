@@ -1,5 +1,5 @@
 import { sign } from "hono/jwt";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const getExpiryTimestamp = (expiry) => {
     const value = parseInt(expiry);
@@ -15,20 +15,34 @@ const getExpiryTimestamp = (expiry) => {
     return Math.floor(Date.now() / 1000) + value * multipliers[unit];
 };
 
+// Generate a unique ID for each login session
+const generateTokenFamily = () => {
+    return randomUUID();
+};
+
+// Generate a unique ID for each refresh token
+const generateTokenId = () => {
+    return randomUUID();
+};
+
 const generateAccessToken = async (userId) => {
     return await sign(
         {
-            id: userId,
+            sub: String(userId),
+            typ: "access",
             exp: getExpiryTimestamp(process.env.ACCESS_TOKEN_EXPIRY)
         },
         process.env.ACCESS_TOKEN_SECRET
     );
 };
 
-const generateRefreshToken = async (userId) => {
+const generateRefreshToken = async (userId, jti, family) => {
     return await sign(
         {
-            id: userId,
+            sub: String(userId),
+            jti,
+            family,
+            typ: "refresh",
             exp: getExpiryTimestamp(process.env.REFRESH_TOKEN_EXPIRY)
         },
         process.env.REFRESH_TOKEN_SECRET
@@ -44,6 +58,8 @@ const hashToken = (token) => {
 export {
     generateAccessToken,
     generateRefreshToken,
+    generateTokenFamily,
+    generateTokenId,
     hashToken,
     getExpiryTimestamp
 };

@@ -1,11 +1,11 @@
+
 import prisma from "../../db/prisma.js";
 import { ApiError } from "../../utils/api-error.js";
+import { revokeUserSessions } from "../auth/auth.redis.js";
 
 const getAllUsers = async ({ page, limit }) => {
-    // 1. Calculate pagination
     const skip = (page - 1) * limit;
 
-    // 2. Fetch users and total count
     const [users, totalUsers] = await Promise.all([
         prisma.user.findMany({
             select: {
@@ -27,7 +27,6 @@ const getAllUsers = async ({ page, limit }) => {
         prisma.user.count()
     ]);
 
-    // 3. Return users with pagination
     return {
         users,
         pagination: {
@@ -43,9 +42,7 @@ const getAllUsers = async ({ page, limit }) => {
 
 const getUserById = async (userId) => {
     const user = await prisma.user.findUnique({
-        where: {
-            id: userId
-        },
+        where: { id: userId },
         select: {
             id: true,
             username: true,
@@ -79,16 +76,12 @@ const getUserById = async (userId) => {
 };
 
 const banUser = async ({ userId, adminId }) => {
-    // 1. Prevent admin from banning themselves
     if (userId === adminId) {
         throw new ApiError(403, "You cannot ban yourself");
     }
 
-    // 2. Find the target user
     const user = await prisma.user.findUnique({
-        where: {
-            id: userId
-        },
+        where: { id: userId },
         select: {
             id: true,
             role: true,
@@ -100,21 +93,19 @@ const banUser = async ({ userId, adminId }) => {
         throw new ApiError(404, "User not found");
     }
 
-    // 3. Prevent banning another admin
     if (user.role === "ADMIN") {
         throw new ApiError(403, "You cannot ban another admin");
     }
 
-    // 4. Check whether the user is already banned
     if (user.isBanned) {
         throw new ApiError(409, "User is already banned");
     }
 
-    // 5. Ban the user
+    // Revoke all refresh-token sessions before banning.
+    await revokeUserSessions(userId);
+
     const updatedUser = await prisma.user.update({
-        where: {
-            id: userId
-        },
+        where: { id: userId },
         data: {
             isBanned: true
         },
@@ -130,11 +121,8 @@ const banUser = async ({ userId, adminId }) => {
 };
 
 const unbanUser = async (userId) => {
-    // 1. Find the user
     const user = await prisma.user.findUnique({
-        where: {
-            id: userId
-        },
+        where: { id: userId },
         select: {
             id: true,
             role: true,
@@ -146,21 +134,16 @@ const unbanUser = async (userId) => {
         throw new ApiError(404, "User not found");
     }
 
-    // 2. Only regular users can be unbanned
     if (user.role === "ADMIN") {
         throw new ApiError(403, "You cannot unban an admin");
     }
 
-    // 3. Check whether the user is already unbanned
     if (!user.isBanned) {
         throw new ApiError(409, "User is not banned");
     }
 
-    // 4. Unban the user
     const updatedUser = await prisma.user.update({
-        where: {
-            id: userId
-        },
+        where: { id: userId },
         data: {
             isBanned: false
         },
@@ -179,5 +162,5 @@ export {
     getAllUsers,
     getUserById,
     banUser,
-    unbanUser,
+    unbanUser
 };

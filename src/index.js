@@ -1,13 +1,24 @@
-import {serve} from '@hono/node-server';
-import app from './app.js';
+import { serve } from "@hono/node-server";
+import app from "./app.js";
+import { connectRedis } from "./db/redis.js";
 import "dotenv/config";
-
 
 const PORT = Number(process.env.PORT) || 3000;
 
-serve({
-    fetch : app.fetch,
-    port : PORT
-});
+const startServer = async () => {
+    try {
+        await connectRedis();
 
-console.log(`Listening on ${PORT}`);
+        serve({
+            fetch: app.fetch,
+            port: PORT
+        });
+
+        console.log(`Listening on ${PORT}`);
+    } catch (error) {
+        console.error("Failed to start server:", error);
+        process.exit(1);
+    }
+};
+
+startServer();
