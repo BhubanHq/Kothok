@@ -1,7 +1,10 @@
 
 import { redisClient } from "../../db/redis.js";
 
+// ============================================
 // Redis key helpers
+// ============================================
+
 const getActiveTokenKey = (jti) => `refresh:token:${jti}`;
 const getUsedTokenKey = (jti) => `refresh:used:${jti}`;
 const getFamilyKey = (family) => `refresh:family:${family}`;
@@ -10,71 +13,132 @@ const getFamilyUserKey = (family) => `refresh:family-user:${family}`;
 const getFamilyExpiryKey = (family) => `refresh:family-expiry:${family}`;
 const getRevokedFamilyKey = (family) => `refresh:revoked-family:${family}`;
 
+// ============================================
+// Helpers
+// ============================================
+
+const getCurrentTimestamp = () => Math.floor(Date.now() / 1000);
+
+
+
+const executeTransaction = async (callback) => {
+    try {
+        return await callback();
+    } catch (error) {
+        const isWatchConflict =
+            error?.name === "WatchError" ||
+            error?.constructor?.name === "WatchError" ||
+            /watched keys has been changed/i.test(error?.message ?? "");
+
+        if (isWatchConflict) {
+            return null;
+        }
+
+        throw error;
+    }
+};
+
+
+const withRedisConnection = async (callback) => {
+    const client = redisClient.duplicate();
+
+    try {
+        await client.connect();
+        return await callback(client);
+    } finally {
+        if (client.isOpen) {
+            await client.quit();
+        }
+    }
+};
+
+// ============================================
 // Register a new refresh-token family
+// ============================================
+
 const storeRefreshToken = async ({
                                      jti,
                                      family,
                                      userId,
                                      expiresAt
                                  }) => {
-    const now = Math.floor(Date.now() / 1000);
-    const ttl = expiresAt - now;
+    const ttl = expiresAt - getCurrentTimestamp();
 
     if (ttl <= 0) {
         throw new Error("Refresh token has already expired");
     }
 
-    const script = `
-        if redis.call('EXISTS', KEYS[1]) == 1
-            or redis.call('EXISTS', KEYS[2]) == 1
-            or redis.call('EXISTS', KEYS[4]) == 1
-            or redis.call('EXISTS', KEYS[5]) == 1
-            or redis.call('EXISTS', KEYS[6]) == 1 then
-            return 0
-        end
+    return withRedisConnection(async (client) => {
+        const activeKey = getActiveTokenKey(jti);
+        const usedKey = getUsedTokenKey(jti);
+        const familyKey = getFamilyKey(family);
+        const userFamiliesKey = getUserFamiliesKey(userId);
+        const familyUserKey = getFamilyUserKey(family);
+        const revokedKey = getRevokedFamilyKey(family);
+        const expiryKey = getFamilyExpiryKey(family);
 
-        redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await client.watch(
+                activeKey,
+                usedKey,
+                familyKey,
+                userFamiliesKey,
+                familyUserKey,
+                revokedKey,
+                expiryKey
+            );
 
-        redis.call('SADD', KEYS[2], ARGV[2])
-        redis.call('EXPIRE', KEYS[2], ARGV[4])
+            const existing = await client.exists([
+                activeKey,
+                usedKey,
+                familyKey,
+                familyUserKey,
+                revokedKey,
+                expiryKey
+            ]);
 
-        redis.call('SADD', KEYS[3], ARGV[1])
+            if (existing > 0) {
+                await client.unwatch();
+                throw new Error("Refresh-token identifiers already exist");
+            }
 
-        redis.call('SET', KEYS[4], ARGV[3], 'EX', ARGV[4])
-        redis.call('SET', KEYS[6], ARGV[5], 'EX', ARGV[4])
+            const transaction = client.multi();
 
-        return 1
-    `;
+            transaction.set(activeKey, family, { EX: ttl });
+            transaction.sAdd(familyKey, jti);
+            transaction.expire(familyKey, ttl);
+            transaction.sAdd(userFamiliesKey, family);
+            transaction.set(familyUserKey, String(userId), { EX: ttl });
+            transaction.set(expiryKey, String(expiresAt), { EX: ttl });
 
-    const result = await redisClient.eval(script, {
-        keys: [
-            getActiveTokenKey(jti),
-            getFamilyKey(family),
-            getUserFamiliesKey(userId),
-            getFamilyUserKey(family),
-            getRevokedFamilyKey(family),
-            getFamilyExpiryKey(family)
-        ],
-        arguments: [
-            family,
-            jti,
-            String(userId),
-            String(ttl),
-            String(expiresAt)
-        ]
+            const result = await executeTransaction(
+                () => transaction.exec()
+            );
+
+            if (result !== null) {
+                return true;
+            }
+        }
+
+        throw new Error(
+            "Unable to register refresh token due to concurrent modifications"
+        );
     });
-
-    if (Number(result) !== 1) {
-        throw new Error("Unable to register refresh-token family");
-    }
 };
 
+// ============================================
 // Check whether a refresh token is active
+// ============================================
+
 const isRefreshTokenActive = async (jti) => {
-    return (await redisClient.exists(getActiveTokenKey(jti))) === 1;
+    const exists = await redisClient.exists(getActiveTokenKey(jti));
+    return exists === 1;
 };
 
-// Atomically rotate a refresh token
+// ============================================
+// Rotate a refresh token
+// ============================================
+
 const rotateRefreshToken = async ({
                                       oldJti,
                                       newJti,
@@ -82,266 +146,359 @@ const rotateRefreshToken = async ({
                                       userId,
                                       newExpiresAt
                                   }) => {
-    const now = Math.floor(Date.now() / 1000);
+    const now = getCurrentTimestamp();
     const newTtl = newExpiresAt - now;
 
     if (newTtl <= 0) {
         throw new Error("New refresh token has already expired");
     }
 
-    const script = `
-        if redis.call('EXISTS', KEYS[5]) == 1 then
-            return {0, 'REVOKED_FAMILY'}
-        end
+    return withRedisConnection(async (client) => {
+        const oldActiveKey = getActiveTokenKey(oldJti);
+        const oldUsedKey = getUsedTokenKey(oldJti);
+        const newActiveKey = getActiveTokenKey(newJti);
+        const newUsedKey = getUsedTokenKey(newJti);
 
-        local familyUser = redis.call('GET', KEYS[6])
+        const familyKey = getFamilyKey(family);
+        const familyUserKey = getFamilyUserKey(family);
+        const userFamiliesKey = getUserFamiliesKey(userId);
+        const familyExpiryKey = getFamilyExpiryKey(family);
+        const revokedFamilyKey = getRevokedFamilyKey(family);
 
-        if familyUser ~= ARGV[4] then
-            return {0, 'USER_MISMATCH'}
-        end
+        const watchedKeys = [
+            oldActiveKey,
+            oldUsedKey,
+            newActiveKey,
+            newUsedKey,
+            familyKey,
+            familyUserKey,
+            userFamiliesKey,
+            familyExpiryKey,
+            revokedFamilyKey
+        ];
 
-        if redis.call('SISMEMBER', KEYS[7], ARGV[3]) ~= 1 then
-            return {0, 'INVALID_FAMILY'}
-        end
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await client.watch(watchedKeys);
 
-        local activeFamily = redis.call('GET', KEYS[1])
-
-        if activeFamily then
-            if activeFamily ~= ARGV[3] then
-                return {0, 'FAMILY_MISMATCH'}
-            end
-
-            if redis.call('SISMEMBER', KEYS[3], ARGV[1]) ~= 1 then
-                return {0, 'INCONSISTENT'}
-            end
-
-            if redis.call('EXISTS', KEYS[4]) == 1 then
-                return {0, 'NEW_TOKEN_EXISTS'}
-            end
-
-            local oldTtl = redis.call('TTL', KEYS[1])
-
-            if oldTtl <= 0 then
-                return {0, 'EXPIRED'}
-            end
-
-            local familyExpiry = tonumber(
-                redis.call('GET', KEYS[8]) or '0'
-            )
-
-            if familyExpiry <= 0 then
-                return {0, 'INVALID_FAMILY'}
-            end
-
-            local updatedExpiry = math.max(
+            const [
+                activeFamily,
+                usedFamily,
+                newActiveExists,
+                newUsedExists,
+                familyUser,
+                isFamilyMember,
+                isFamilyRegistered,
                 familyExpiry,
-                tonumber(ARGV[5])
-            )
+                isRevoked
+            ] = await Promise.all([
+                client.get(oldActiveKey),
+                client.get(oldUsedKey),
+                client.exists(newActiveKey),
+                client.exists(newUsedKey),
+                client.get(familyUserKey),
+                client.sIsMember(familyKey, oldJti),
+                client.sIsMember(userFamiliesKey, family),
+                client.get(familyExpiryKey),
+                client.exists(revokedFamilyKey)
+            ]);
 
-            local familyTtl = updatedExpiry - tonumber(ARGV[6])
+            if (isRevoked) {
+                await client.unwatch();
+                return { success: false, reason: "REVOKED_FAMILY" };
+            }
 
-            if familyTtl <= 0 then
-                return {0, 'EXPIRED'}
-            end
+            if (familyUser !== String(userId)) {
+                await client.unwatch();
+                return { success: false, reason: "USER_MISMATCH" };
+            }
 
-            redis.call('DEL', KEYS[1])
-            redis.call('SREM', KEYS[3], ARGV[1])
+            if (!isFamilyRegistered || !familyExpiry) {
+                await client.unwatch();
+                return { success: false, reason: "INVALID_FAMILY" };
+            }
 
-            redis.call('SET', KEYS[2], activeFamily, 'EX', oldTtl)
+            if (Number(familyExpiry) <= now) {
+                await client.unwatch();
+                return { success: false, reason: "EXPIRED" };
+            }
 
-            redis.call('SET', KEYS[4], activeFamily, 'EX', ARGV[7])
-            redis.call('SADD', KEYS[3], ARGV[2])
+            if (newActiveExists || newUsedExists) {
+                await client.unwatch();
+                return { success: false, reason: "NEW_TOKEN_EXISTS" };
+            }
 
-            redis.call('EXPIRE', KEYS[3], familyTtl)
-            redis.call('EXPIRE', KEYS[6], familyTtl)
+            // Normal rotation
+            if (activeFamily) {
+                if (activeFamily !== family) {
+                    await client.unwatch();
+                    return { success: false, reason: "FAMILY_MISMATCH" };
+                }
 
-            redis.call('SET', KEYS[8], updatedExpiry, 'EX', familyTtl)
+                if (!isFamilyMember) {
+                    await client.unwatch();
+                    return { success: false, reason: "INCONSISTENT" };
+                }
 
-            return {1, 'ROTATED'}
-        end
+                const oldTtl = await client.ttl(oldActiveKey);
 
-        local usedFamily = redis.call('GET', KEYS[2])
+                if (oldTtl <= 0) {
+                    await client.unwatch();
+                    return { success: false, reason: "EXPIRED" };
+                }
 
-        if usedFamily then
-            if usedFamily ~= ARGV[3] then
-                return {0, 'FAMILY_MISMATCH'}
-            end
+                const updatedExpiry = Math.max(
+                    Number(familyExpiry),
+                    newExpiresAt
+                );
 
-            local familyExpiry = tonumber(
-                redis.call('GET', KEYS[8]) or '0'
-            )
+                const familyTtl = updatedExpiry - now;
 
-            local familyTtl = familyExpiry - tonumber(ARGV[6])
+                if (familyTtl <= 0) {
+                    await client.unwatch();
+                    return { success: false, reason: "EXPIRED" };
+                }
 
-            if familyTtl <= 0 then
-                return {0, 'INVALID'}
-            end
+                const transaction = client.multi();
 
-            local members = redis.call('SMEMBERS', KEYS[3])
+                transaction.del(oldActiveKey);
+                transaction.sRem(familyKey, oldJti);
 
-            for _, jti in ipairs(members) do
-                redis.call('DEL', 'refresh:token:' .. jti)
-            end
+                transaction.set(oldUsedKey, family, {
+                    EX: oldTtl
+                });
 
-            redis.call('DEL', KEYS[3])
-            redis.call('DEL', KEYS[6])
-            redis.call('DEL', KEYS[8])
+                transaction.set(newActiveKey, family, {
+                    EX: newTtl
+                });
 
-            redis.call('SREM', KEYS[7], ARGV[3])
+                transaction.sAdd(familyKey, newJti);
+                transaction.expire(familyKey, familyTtl);
+                transaction.expire(familyUserKey, familyTtl);
 
-            redis.call(
-                'SET',
-                KEYS[5],
-                '1',
-                'EX',
-                familyTtl
-            )
+                transaction.set(familyExpiryKey, String(updatedExpiry), {
+                    EX: familyTtl
+                });
 
-            return {0, 'REUSE'}
-        end
+                const result = await executeTransaction(
+                    () => transaction.exec()
+                );
 
-        return {0, 'INVALID'}
-    `;
+                if (result === null) {
+                    continue;
+                }
 
-    const result = await redisClient.eval(script, {
-        keys: [
-            getActiveTokenKey(oldJti),
-            getUsedTokenKey(oldJti),
-            getFamilyKey(family),
-            getActiveTokenKey(newJti),
-            getRevokedFamilyKey(family),
-            getFamilyUserKey(family),
-            getUserFamiliesKey(userId),
-            getFamilyExpiryKey(family)
-        ],
-        arguments: [
-            oldJti,
-            newJti,
-            family,
-            String(userId),
-            String(newExpiresAt),
-            String(now),
-            String(newTtl)
-        ]
+                return { success: true, reason: "ROTATED" };
+            }
+
+            // Reuse detection
+            if (usedFamily) {
+                if (usedFamily !== family) {
+                    await client.unwatch();
+                    return { success: false, reason: "FAMILY_MISMATCH" };
+                }
+
+                const familyTtl = Number(familyExpiry) - now;
+
+                if (familyTtl <= 0) {
+                    await client.unwatch();
+                    return { success: false, reason: "INVALID" };
+                }
+
+                const members = await client.sMembers(familyKey);
+
+                const transaction = client.multi();
+
+                for (const jti of members) {
+                    transaction.del(getActiveTokenKey(jti));
+                }
+
+                transaction.del(familyKey);
+                transaction.del(familyUserKey);
+                transaction.del(familyExpiryKey);
+
+                transaction.sRem(userFamiliesKey, family);
+
+                transaction.set(revokedFamilyKey, "1", {
+                    EX: familyTtl
+                });
+
+                const result = await executeTransaction(
+                    () => transaction.exec()
+                );
+
+                if (result === null) {
+                    continue;
+                }
+
+                return { success: false, reason: "REUSE" };
+            }
+
+            await client.unwatch();
+            return { success: false, reason: "INVALID" };
+        }
+
+        return {
+            success: false,
+            reason: "CONCURRENT_MODIFICATION"
+        };
     });
-
-    return {
-        success: Number(result[0]) === 1,
-        reason: result[1]
-    };
 };
 
-// Revoke one complete family
+// ============================================
+// Revoke one complete token family
+// ============================================
+
 const revokeTokenFamily = async (family) => {
-    const script = `
-        local familyExpiry = tonumber(
-            redis.call('GET', KEYS[4]) or '0'
-        )
+    return withRedisConnection(async (client) => {
+        const familyKey = getFamilyKey(family);
+        const familyUserKey = getFamilyUserKey(family);
+        const revokedKey = getRevokedFamilyKey(family);
+        const expiryKey = getFamilyExpiryKey(family);
 
-        local now = tonumber(ARGV[1])
-        local familyTtl = familyExpiry - now
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await client.watch(
+                familyKey,
+                familyUserKey,
+                expiryKey,
+                revokedKey
+            );
 
-        local members = redis.call('SMEMBERS', KEYS[1])
-        local userId = redis.call('GET', KEYS[2])
+            const [members, userId, expiry] = await Promise.all([
+                client.sMembers(familyKey),
+                client.get(familyUserKey),
+                client.get(expiryKey)
+            ]);
 
-        for _, jti in ipairs(members) do
-            redis.call('DEL', 'refresh:token:' .. jti)
-        end
+            const ttl = Number(expiry || 0) - getCurrentTimestamp();
 
-        if userId then
-            redis.call(
-                'SREM',
-                'refresh:user:' .. userId .. ':families',
-                ARGV[2]
-            )
-        end
+            const transaction = client.multi();
 
-        redis.call('DEL', KEYS[1])
-        redis.call('DEL', KEYS[2])
-        redis.call('DEL', KEYS[4])
+            for (const jti of members) {
+                transaction.del(getActiveTokenKey(jti));
+            }
 
-        if familyTtl > 0 then
-            redis.call(
-                'SET',
-                KEYS[3],
-                '1',
-                'EX',
-                familyTtl
-            )
-        end
+            if (userId) {
+                transaction.sRem(getUserFamiliesKey(userId), family);
+            }
 
-        return #members
-    `;
+            transaction.del(familyKey);
+            transaction.del(familyUserKey);
+            transaction.del(expiryKey);
 
-    const result = await redisClient.eval(script, {
-        keys: [
-            getFamilyKey(family),
-            getFamilyUserKey(family),
-            getRevokedFamilyKey(family),
-            getFamilyExpiryKey(family)
-        ],
-        arguments: [
-            String(Math.floor(Date.now() / 1000)),
-            family
-        ]
+            if (ttl > 0) {
+                transaction.set(revokedKey, "1", { EX: ttl });
+            }
+
+            const result = await executeTransaction(
+                () => transaction.exec()
+            );
+
+            if (result !== null) {
+                return members.length;
+            }
+        }
+
+        throw new Error(
+            "Unable to revoke token family due to concurrent modifications"
+        );
     });
-
-    return Number(result);
 };
 
-// Revoke all families belonging to a user
+// ============================================
+// Revoke all sessions belonging to a user
+// ============================================
+
 const revokeUserSessions = async (userId) => {
-    const script = `
-        local families = redis.call('SMEMBERS', KEYS[1])
-        local revokedCount = 0
-        local now = tonumber(ARGV[1])
+    return withRedisConnection(async (client) => {
+        const userFamiliesKey = getUserFamiliesKey(userId);
 
-        for _, family in ipairs(families) do
-            local familyKey = 'refresh:family:' .. family
-            local familyUserKey = 'refresh:family-user:' .. family
-            local revokedFamilyKey = 'refresh:revoked-family:' .. family
-            local familyExpiryKey = 'refresh:family-expiry:' .. family
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await client.watch(userFamiliesKey);
 
-            local familyExpiry = tonumber(
-                redis.call('GET', familyExpiryKey) or '0'
-            )
+            const families = await client.sMembers(userFamiliesKey);
 
-            local familyTtl = familyExpiry - now
+            const familyDetails = [];
 
-            local members = redis.call('SMEMBERS', familyKey)
+            for (const family of families) {
+                const familyKey = getFamilyKey(family);
+                const familyUserKey = getFamilyUserKey(family);
+                const familyExpiryKey = getFamilyExpiryKey(family);
+                const revokedKey = getRevokedFamilyKey(family);
 
-            for _, jti in ipairs(members) do
-                redis.call('DEL', 'refresh:token:' .. jti)
-                revokedCount = revokedCount + 1
-            end
+                await client.watch(
+                    familyKey,
+                    familyUserKey,
+                    familyExpiryKey,
+                    revokedKey
+                );
 
-            redis.call('DEL', familyKey)
-            redis.call('DEL', familyUserKey)
-            redis.call('DEL', familyExpiryKey)
+                const [members, owner, expiry] = await Promise.all([
+                    client.sMembers(familyKey),
+                    client.get(familyUserKey),
+                    client.get(familyExpiryKey)
+                ]);
 
-            if familyTtl > 0 then
-                redis.call(
-                    'SET',
-                    revokedFamilyKey,
-                    '1',
-                    'EX',
-                    familyTtl
-                )
-            end
-        end
+                familyDetails.push({
+                    family,
+                    members,
+                    owner,
+                    expiry
+                });
+            }
 
-        redis.call('DEL', KEYS[1])
+            const transaction = client.multi();
+            let revokedCount = 0;
 
-        return revokedCount
-    `;
+            for (const details of familyDetails) {
+                const {
+                    family,
+                    members,
+                    owner,
+                    expiry
+                } = details;
 
-    const result = await redisClient.eval(script, {
-        keys: [getUserFamiliesKey(userId)],
-        arguments: [String(Math.floor(Date.now() / 1000))]
+                if (owner !== String(userId)) {
+                    continue;
+                }
+
+                const ttl = Number(expiry || 0) - getCurrentTimestamp();
+
+                for (const jti of members) {
+                    transaction.del(getActiveTokenKey(jti));
+                    revokedCount++;
+                }
+
+                transaction.del(getFamilyKey(family));
+                transaction.del(getFamilyUserKey(family));
+                transaction.del(getFamilyExpiryKey(family));
+
+                if (ttl > 0) {
+                    transaction.set(getRevokedFamilyKey(family), "1", {
+                        EX: ttl
+                    });
+                }
+
+                transaction.sRem(userFamiliesKey, family);
+            }
+
+            const result = await executeTransaction(
+                () => transaction.exec()
+            );
+
+            if (result !== null) {
+                return revokedCount;
+            }
+        }
+
+        throw new Error(
+            "Unable to revoke user sessions due to concurrent modifications"
+        );
     });
-
-    return Number(result);
 };
+
+// ============================================
+// Exports
+// ============================================
 
 export {
     getActiveTokenKey,
